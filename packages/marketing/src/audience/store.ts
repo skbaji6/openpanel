@@ -115,6 +115,9 @@ const DEFINITION_UNCHANGED =
   'SELECT 1 FROM marketing.audiences WHERE id = $1::uuid AND version = $2 FOR SHARE';
 const ANY_CAMPAIGN =
   'SELECT 1 FROM marketing.campaigns WHERE audience_id = $1::uuid LIMIT 1';
+// A journey that names a deleted audience would enroll nobody, silently.
+const ANY_JOURNEY =
+  "SELECT 1 FROM marketing.rules WHERE definition->>'audienceId' = $1::text LIMIT 1";
 const WIPE_STAGING =
   'DELETE FROM marketing.materialize_exclusions WHERE job_id = $1::uuid';
 const DISCARD_UNFROZEN = `DELETE FROM marketing.audience_snapshot_ids s USING marketing.audiences a
@@ -476,6 +479,9 @@ export function createAudienceStore(deps: StoreDeps) {
         if (
           (await tx.$queryRawUnsafe<unknown[]>(ANY_CAMPAIGN, id)).length > 0
         ) {
+          throw new HttpError(409, 'audience_in_use');
+        }
+        if ((await tx.$queryRawUnsafe<unknown[]>(ANY_JOURNEY, id)).length > 0) {
           throw new HttpError(409, 'audience_in_use');
         }
         await tx.$executeRawUnsafe(

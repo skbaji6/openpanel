@@ -386,6 +386,61 @@ describe('engine', () => {
     expect(await count('events')).toBe(1);
   });
 
+  describe('audience targeting', () => {
+    const AUDIENCE = '6f1c1c6e-0b0a-4a52-9d7e-1b7a2f5e8c11';
+
+    it('enrolls members only and asks once per profile in a batch', async () => {
+      const asked: string[] = [];
+      const targeted = createEngine({
+        sql,
+        now: () => clock,
+        isAudienceMember: async (_project, audienceId, profileId) => {
+          asked.push(`${audienceId}:${profileId}`);
+          return profileId === PROFILE;
+        },
+      });
+      await insertRule(rule({ audienceId: AUDIENCE }));
+      await targeted.handleEvents([
+        event('purchase', at(0)),
+        event('purchase', at(1)),
+      ]);
+
+      expect(await count('enrollments')).toBe(1);
+      expect(asked).toEqual([`${AUDIENCE}:${PROFILE}`]);
+    });
+
+    it('skips the audience check for a profile that is already enrolled', async () => {
+      let asked = 0;
+      const targeted = createEngine({
+        sql,
+        now: () => clock,
+        isAudienceMember: async () => {
+          asked += 1;
+          return true;
+        },
+      });
+      await insertRule(rule({ audienceId: AUDIENCE }));
+      await targeted.handleEvent(event('purchase', at(0)));
+      await targeted.handleEvent(event('purchase', at(1)));
+
+      expect(asked).toBe(1);
+      expect(await count('enrollments')).toBe(1);
+    });
+
+    it('enrolls nobody when the check says no or is not configured', async () => {
+      await insertRule(rule({ audienceId: AUDIENCE }));
+      await engine.handleEvent(event('purchase', at(0)));
+      const denying = createEngine({
+        sql,
+        now: () => clock,
+        isAudienceMember: async () => false,
+      });
+      await denying.handleEvent(event('purchase', at(1)));
+
+      expect(await count('enrollments')).toBe(0);
+    });
+  });
+
   it('a paused rule does not enroll', async () => {
     await insertRule(rule(), PROJECT_A, 'paused');
     await engine.handleEvent(event('purchase', at(0)));

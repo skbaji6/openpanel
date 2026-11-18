@@ -78,6 +78,8 @@ export const zRuleDefinition = z.object({
       .optional(),
   }),
   matchOn: z.string().min(1).optional(),
+  // Only members of this audience enter, checked when the trigger event fires.
+  audienceId: z.uuid().optional(),
   goal: zGoal,
   steps: z
     .array(zStep)

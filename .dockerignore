@@ -25,3 +25,6 @@ converage
 packages/db/src/generated
 **/GeoLite2-*.mmdb
 tmp
+
+# Local git worktrees carry their own databases; never image input.
+.worktrees

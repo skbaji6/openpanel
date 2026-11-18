@@ -8,7 +8,7 @@ import {
   useMarketingFetch,
   useMarketingQueryKey,
 } from './api';
-import type { DimensionValue } from './campaign-contract';
+import type { AudienceRow, DimensionValue } from './campaign-contract';
 import {
   CHANNELS,
   type Channel,
@@ -29,6 +29,7 @@ import { coverage, describeCoverage, emptyMessages } from './step-variants';
 import { StepMessagesEditor } from './step-variants-editor';
 import { InputWithLabel, WithLabel } from '@/components/forms/input-with-label';
 import { Button } from '@/components/ui/button';
+import { Combobox } from '@/components/ui/combobox';
 import { Input } from '@/components/ui/input';
 import {
   Select,
@@ -41,6 +42,7 @@ import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useAppParams } from '@/hooks/use-app-params';
 import { useEventNames } from '@/hooks/use-event-names';
+import { useEventProperties } from '@/hooks/use-event-properties';
 import { cn } from '@/utils/cn';
 
 const MINUTE = 60;
@@ -59,7 +61,6 @@ const GUESS_NOTES: Record<JourneyField, string> = {
     'Imported guess, confirm: no student enters until this event is real.',
   goal: 'Imported guess, confirm: no student finishes until this event is real.',
 };
-const EVENT_NAMES_LIST_ID = 'marketing-event-names';
 const CHANNEL_LABELS: Record<Channel, string> = {
   email: 'Email',
   webhook: 'Webhook',
@@ -291,6 +292,120 @@ function TimelineNode({
   );
 }
 
+function EventSelect({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  const { projectId } = useAppParams();
+  const names = useEventNames({ projectId, anyEvents: false }).map(
+    (event) => event.name
+  );
+  // An imported guess that is not an event yet stays visible so the user can see what to replace.
+  const options = value && !names.includes(value) ? [value, ...names] : names;
+  return (
+    <WithLabel id={id} label={label}>
+      <Combobox
+        id={id}
+        items={options.map((name) => ({ value: name, label: name }))}
+        onChange={onChange}
+        placeholder="Select an event"
+        searchable
+        value={value}
+      />
+    </WithLabel>
+  );
+}
+
+const CUSTOM_PROPERTY_PREFIX = 'properties.';
+
+/** Offers the custom properties seen on `event`; the rule stores the name without the prefix. */
+function PropertySelect({
+  label,
+  event,
+  value,
+  onChange,
+  hint,
+  className,
+  emptyLabel,
+}: {
+  label: string;
+  event: string;
+  value: string;
+  onChange: (value: string) => void;
+  hint?: string;
+  className?: string;
+  emptyLabel?: string;
+}) {
+  const id = useId();
+  const { projectId } = useAppParams();
+  const seen = useEventProperties({ projectId, event })
+    .filter((name) => name.startsWith(CUSTOM_PROPERTY_PREFIX))
+    .map((name) => name.slice(CUSTOM_PROPERTY_PREFIX.length));
+  const names = value && !seen.includes(value) ? [value, ...seen] : seen;
+  const items = names.map((name) => ({ value: name, label: name }));
+  return (
+    <WithLabel className={className} hint={hint} id={id} label={label}>
+      <Combobox
+        id={id}
+        items={
+          emptyLabel ? [{ value: '', label: emptyLabel }, ...items] : items
+        }
+        onChange={onChange}
+        placeholder={emptyLabel ?? 'Select a property'}
+        searchable
+        value={value}
+      />
+    </WithLabel>
+  );
+}
+
+const EVERYONE = '';
+
+function AudienceSelect({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  const marketingFetch = useMarketingFetch();
+  const queryKey = useMarketingQueryKey();
+  const audiences = useQuery({
+    queryKey: queryKey('audiences'),
+    queryFn: () => marketingFetch<{ audiences: AudienceRow[] }>('audiences'),
+  });
+  const items = [
+    { value: EVERYONE, label: 'Everyone who triggers the event' },
+    ...(audiences.data?.audiences ?? []).map((audience) => ({
+      value: audience.id,
+      label: audience.name,
+    })),
+  ];
+  return (
+    <WithLabel
+      hint="Only members of this audience enter the journey. Membership is checked when the trigger event happens."
+      id={id}
+      label="Audience"
+    >
+      <Combobox
+        id={id}
+        items={items}
+        onChange={onChange}
+        placeholder="Everyone who triggers the event"
+        searchable
+        value={value}
+      />
+    </WithLabel>
+  );
+}
+
 function TriggerFields({
   definition,
   onChange,
@@ -308,30 +423,21 @@ function TriggerFields({
     });
   return (
     <>
-      <InputWithLabel
+      <EventSelect
         label="Trigger event"
-        list={EVENT_NAMES_LIST_ID}
         onChange={(event) =>
-          onChange({
-            ...definition,
-            trigger: { ...trigger, event: event.target.value },
-          })
+          onChange({ ...definition, trigger: { ...trigger, event } })
         }
-        placeholder="add_to_cart"
         value={trigger.event}
       />
       {filters.map((filter, index) => (
         <div className="row items-end gap-2" key={filterKeys.keys[index]}>
-          <InputWithLabel
+          <PropertySelect
             className="flex-1"
+            event={trigger.event}
             label={`Filter ${index + 1} property`}
-            onChange={(event) =>
-              setFilters(
-                replaceAt(filters, index, {
-                  ...filter,
-                  property: event.target.value,
-                })
-              )
+            onChange={(property) =>
+              setFilters(replaceAt(filters, index, { ...filter, property }))
             }
             value={filter.property}
           />
@@ -372,17 +478,21 @@ function TriggerFields({
       >
         Add filter
       </Button>
-      <InputWithLabel
-        hint="Enroll the profile once per value of this event property (e.g. one journey per item). Leave empty for one journey per profile."
+      <PropertySelect
+        emptyLabel="None (one journey per profile)"
+        event={trigger.event}
+        hint="Enroll the profile once per value of this event property (e.g. one journey per book)."
         label="Match on property"
-        onChange={(event) =>
-          onChange({
-            ...definition,
-            matchOn: event.target.value || undefined,
-          })
+        onChange={(matchOn) =>
+          onChange({ ...definition, matchOn: matchOn || undefined })
         }
-        placeholder="item_id"
         value={definition.matchOn ?? ''}
+      />
+      <AudienceSelect
+        onChange={(audienceId) =>
+          onChange({ ...definition, audienceId: audienceId || undefined })
+        }
+        value={definition.audienceId ?? ''}
       />
     </>
   );
@@ -530,22 +640,18 @@ function GoalFields({
       />
       <p className="text-muted-foreground text-sm">{GOAL_HELP[goal.kind]}</p>
       {goal.kind !== 'inactivity' && (
-        <InputWithLabel
+        <EventSelect
           label="Goal event"
-          list={EVENT_NAMES_LIST_ID}
-          onChange={(event) => setGoal({ ...goal, event: event.target.value })}
-          placeholder="purchase"
+          onChange={(event) => setGoal({ ...goal, event })}
           value={goal.event}
         />
       )}
       {goal.kind === 'set' && (
         <>
-          <InputWithLabel
+          <PropertySelect
+            event={goal.event}
             label="Goal event property"
-            onChange={(event) =>
-              setGoal({ ...goal, property: event.target.value })
-            }
-            placeholder="section_id"
+            onChange={(property) => setGoal({ ...goal, property })}
             value={goal.property}
           />
           <InputWithLabel
@@ -676,11 +782,9 @@ export function RuleEditor({
   initial: RuleDefinition;
   onClose: () => void;
 }) {
-  const { projectId } = useAppParams();
   const marketingFetch = useMarketingFetch();
   const queryKey = useMarketingQueryKey();
   const client = useQueryClient();
-  const eventNames = useEventNames({ projectId, anyEvents: false });
   const [definition, setDefinition] = useState(initial);
   const stepKeys = useRowKeys(initial.steps.length);
   const [issues, setIssues] = useState<string[]>([]);
@@ -753,11 +857,6 @@ export function RuleEditor({
   return (
     <div className="col gap-6">
       <form className="col gap-6" onSubmit={submit}>
-        <datalist id={EVENT_NAMES_LIST_ID}>
-          {eventNames.map((event) => (
-            <option key={event.name} value={event.name} />
-          ))}
-        </datalist>
         <InputWithLabel
           label="Rule name"
           onChange={(event) =>

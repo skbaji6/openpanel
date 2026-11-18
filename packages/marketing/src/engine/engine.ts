@@ -104,18 +104,32 @@ const INSERT_EVENTS_SQL = `
   ON CONFLICT (project_id, event_id) DO NOTHING
   RETURNING project_id, event_id`;
 
+// An enrollment that stops a new one. Placeholders: project, rule, profile, match value, now, reentry, cooldown.
+const blockingEnrollment = (p: string[]) => `
+      SELECT 1 FROM marketing.enrollments
+      WHERE project_id = ${p[0]} AND profile_id = ${p[2]} AND rule_id = ${p[1]}::uuid AND match_value = ${p[3]}
+        AND (status = 'active'
+             OR (status = 'completed' AND (NOT ${p[5]}::boolean
+                 OR created_at > ${p[4]}::timestamptz - make_interval(secs => ${p[6]}::double precision))))`;
+
+// Params: project, rule, profile, match value, now, reentry, cooldown.
+const ALREADY_ENROLLED_SQL = blockingEnrollment([
+  '$1',
+  '$2',
+  '$3',
+  '$4',
+  '$5',
+  '$6',
+  '$7',
+]);
+
 // Params: project, rule id, snapshot, profile, match value, trigger time, now, reentry enabled, cooldown seconds.
 export const ENROLL_SQL = `
   WITH enrollment AS (
     INSERT INTO marketing.enrollments
       (id, project_id, rule_id, rule_snapshot, profile_id, match_value, status, trigger_time, created_at)
     SELECT gen_random_uuid(), $1, $2::uuid, $3::jsonb, $4, $5, 'active', $6::timestamptz, $7::timestamptz
-    WHERE NOT EXISTS (
-      SELECT 1 FROM marketing.enrollments
-      WHERE project_id = $1 AND profile_id = $4 AND rule_id = $2::uuid AND match_value = $5
-        AND (status = 'active'
-             OR (status = 'completed' AND (NOT $8::boolean
-                 OR created_at > $7::timestamptz - make_interval(secs => $9::double precision)))))
+    WHERE NOT EXISTS (${blockingEnrollment(['$1', '$2', '$4', '$5', '$7', '$8', '$9'])})
     ON CONFLICT (project_id, rule_id, profile_id, match_value) WHERE status = 'active' DO NOTHING
     RETURNING id, trigger_time
   ), new_steps AS (
@@ -382,7 +396,18 @@ async function completeIfMet(db: Queryable, enrollmentId: string) {
   }
 }
 
-export function createEngine(deps: { sql: Sql; now?: () => Date }) {
+export type AudienceMembership = (
+  projectId: string,
+  audienceId: string,
+  profileId: string
+) => Promise<boolean>;
+
+export function createEngine(deps: {
+  sql: Sql;
+  now?: () => Date;
+  // Without it a rule that names an audience enrolls nobody.
+  isAudienceMember?: AudienceMembership;
+}) {
   const now = deps.now ?? (() => new Date());
 
   async function enroll(
@@ -425,13 +450,45 @@ export function createEngine(deps: { sql: Sql; now?: () => Date }) {
     return row?.id;
   }
 
+  async function isAlreadyEnrolled(
+    db: Queryable,
+    rule: RuleRow,
+    event: NormalizedEvent
+  ): Promise<boolean> {
+    const { definition } = rule;
+    const matchValue = definition.matchOn
+      ? (propertyAsString(event.properties, definition.matchOn) ?? '')
+      : '';
+    const rows = await db.$queryRawUnsafe<unknown[]>(
+      ALREADY_ENROLLED_SQL,
+      event.projectId,
+      rule.id,
+      event.profileId,
+      matchValue,
+      now().toISOString(),
+      definition.reentry.enabled,
+      definition.reentry.cooldownSeconds
+    );
+    return rows.length > 0;
+  }
+
   async function processEvent(
     db: Queryable,
     event: NormalizedEvent,
-    rules: RuleRow[]
+    rules: RuleRow[],
+    isMember: AudienceMembership
   ) {
     for (const rule of rules) {
       if (!matchesTrigger(rule.definition, event)) {
+        continue;
+      }
+      const { audienceId } = rule.definition;
+      // An enrollment that blocks a new one makes the check pointless, so skip the audience call.
+      if (
+        audienceId &&
+        !(await isAlreadyEnrolled(db, rule, event)) &&
+        !(await isMember(event.projectId, audienceId, event.profileId))
+      ) {
         continue;
       }
       const enrollmentId = await enroll(db, rule, event);
@@ -464,6 +521,34 @@ export function createEngine(deps: { sql: Sql; now?: () => Date }) {
     );
   }
 
+  async function prefetchMemberships(
+    events: NormalizedEvent[],
+    isMember: AudienceMembership
+  ): Promise<void> {
+    const rulesByProject = new Map<string, RuleRow[]>();
+    const pending: Promise<boolean>[] = [];
+    for (const event of events) {
+      let rules = rulesByProject.get(event.projectId);
+      if (!rules) {
+        rules = (await loadActiveRules(deps.sql, event.projectId)).filter(
+          (rule) => rule.definition.audienceId
+        );
+        rulesByProject.set(event.projectId, rules);
+      }
+      for (const rule of rules) {
+        const { audienceId } = rule.definition;
+        if (
+          audienceId &&
+          matchesTrigger(rule.definition, event) &&
+          !(await isAlreadyEnrolled(deps.sql, rule, event))
+        ) {
+          pending.push(isMember(event.projectId, audienceId, event.profileId));
+        }
+      }
+    }
+    await Promise.all(pending);
+  }
+
   async function handleEvents(events: NormalizedEvent[]): Promise<void> {
     const latestAllowed = now().getTime() + MAX_FUTURE_SKEW_MS;
     const ordered = events
@@ -473,6 +558,21 @@ export function createEngine(deps: { sql: Sql; now?: () => Date }) {
     if (ordered.length === 0) {
       return;
     }
+    // One answer per audience and profile for the whole batch.
+    const memberships = new Map<string, Promise<boolean>>();
+    const isMember: AudienceMembership = (projectId, audienceId, profileId) => {
+      const key = `${projectId}:${audienceId}:${profileId}`;
+      let answer = memberships.get(key);
+      if (!answer) {
+        answer = deps.isAudienceMember
+          ? deps.isAudienceMember(projectId, audienceId, profileId)
+          : Promise.resolve(false);
+        memberships.set(key, answer);
+      }
+      return answer;
+    };
+    // Ask the audience source before the transaction opens: its HTTP calls must not hold row locks.
+    await prefetchMemberships(ordered, isMember);
     await deps.sql.$transaction(
       async (tx) => {
         await lockRules(tx, 'shared');
@@ -489,7 +589,7 @@ export function createEngine(deps: { sql: Sql; now?: () => Date }) {
             rules = await loadActiveRules(tx, event.projectId);
             rulesByProject.set(event.projectId, rules);
           }
-          await processEvent(tx, event, rules);
+          await processEvent(tx, event, rules, isMember);
         }
       },
       {

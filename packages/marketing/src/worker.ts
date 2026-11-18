@@ -151,6 +151,7 @@ export async function startWorker(
     { runReapTick, startDispatchLane },
     { runTestSendTick },
     { runJourneyTestSendTick },
+    { createAudienceGate },
   ] = await Promise.all([
     import('./db/client'),
     import('./db/migrate'),
@@ -172,6 +173,7 @@ export async function startWorker(
     import('./campaign/dispatch-lane'),
     import('./campaign/test-sends'),
     import('./journeys/test-send'),
+    import('./engine/audience-gate'),
   ]);
   const now = () => new Date();
   const secrets = secretsOf(cfg);
@@ -196,8 +198,6 @@ export async function startWorker(
     registerDefaultAdapters({ webhookAllowHosts: cfg.webhookAllowHosts });
     // Pooled SMTP connections close only after every sending job above them has stopped.
     started.push({ stop: async () => closeBatchAdapters() });
-    const engine = buildEngine({ sql });
-
     const redis = getRedisCache();
     started.push({ stop: async () => redis.disconnect() });
     const sources = createSourceResolver({ sql, cfg, redis });
@@ -209,11 +209,21 @@ export async function startWorker(
       log: (message) => console.warn(LOG_PREFIX, message),
     });
     const sourceFor = (projectId: string) => sources.forProject(projectId);
+    const audiences = createAudienceStore({ sql, source: sourceFor, now });
+    const engine = buildEngine({
+      sql,
+      isAudienceMember: createAudienceGate({
+        audiences,
+        sql,
+        source: sourceFor,
+        log: (message) => console.warn(LOG_PREFIX, message),
+      }),
+    });
     const templates = createTemplateRegistry({ sql, now });
     const campaigns = createCampaignService({
       sql,
       cfg,
-      audiences: createAudienceStore({ sql, source: sourceFor, now }),
+      audiences,
       source: sourceFor,
       now,
       channelReady: createChannelReady({ sql, registry: templates }),
