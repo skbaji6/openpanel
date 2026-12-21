@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, mock } from 'bun:test';
 import { omit } from 'ramda';
 import { MixpanelProvider } from './mixpanel';
 
@@ -342,5 +342,56 @@ describe('mixpanel', () => {
 
     // Undefined defaults to 'us' without throwing
     expect(() => new MixpanelProvider('pid', { ...base })).not.toThrow();
+  });
+
+  it('sends the engage session_id back when paging profiles', async () => {
+    const provider = new MixpanelProvider('pid', {
+      from: '2025-01-01',
+      to: '2025-01-01',
+      serviceAccount: 'sa',
+      serviceSecret: 'ss',
+      projectId: '123',
+      provider: 'mixpanel',
+      type: 'api',
+    });
+    const pageSize = 5000;
+    const fullPage = Array.from({ length: pageSize }, (_, index) => ({
+      $distinct_id: String(index),
+    }));
+    const requestBodies: URLSearchParams[] = [];
+    const originalFetch = globalThis.fetch;
+    const fetchMock = mock((_url: unknown, init?: { body?: unknown }) => {
+      const body = new URLSearchParams(String(init?.body));
+      requestBodies.push(body);
+      // Mixpanel's Engage API refuses page > 0 without the first page's session_id.
+      if (body.get('page') !== '0' && body.get('session_id') !== 'engage-1') {
+        return Promise.resolve(
+          Response.json(
+            { error: 'must have session_id when requesting page > 0' },
+            { status: 400 }
+          )
+        );
+      }
+      const results =
+        body.get('page') === '0' ? fullPage : [{ $distinct_id: 'last' }];
+      return Promise.resolve(
+        Response.json({ results, session_id: 'engage-1' })
+      );
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      let profiles = 0;
+      for await (const _profile of provider.streamProfiles()) {
+        profiles++;
+      }
+      expect(profiles).toBe(pageSize + 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(requestBodies[0]?.get('session_id')).toBeNull();
+    expect(requestBodies[1]?.get('session_id')).toBe('engage-1');
   });
 });
